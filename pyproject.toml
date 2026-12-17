@@ -1,0 +1,8 @@
+[project]
+name = "taskvantage-payments"
+version = "0.1.0"
+description = "TaskVantage payments ledger (demo app for autonomous PR review with Okta Privileged Access workload identity)"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

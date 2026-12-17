@@ -1,0 +1,118 @@
+name: AI Code Review
+
+# An autonomous agent reviews every pull request. It holds no static API key:
+# the job proves who it is with GitHub's OIDC token, Okta Privileged Access
+# (OPA) verifies that identity against a workload connection and role, and
+# only then releases the model credential from the OPA vault for this run.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write          # lets the job request a GitHub OIDC token
+
+concurrency:
+  group: ai-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: Autonomous review (identity via Okta Privileged Access)
+    runs-on: ubuntu-24.04
+    env:
+      OPA_ADDR: ${{ vars.OPA_ADDR }}
+      SFT_TEAM: ${{ vars.SFT_TEAM }}
+      OPA_WORKLOAD_CONNECTION: ${{ vars.OPA_WORKLOAD_CONNECTION }}
+      OPA_WORKLOAD_ROLE: ${{ vars.OPA_WORKLOAD_ROLE }}
+      SECRET_RESOURCE_GROUP: ${{ vars.SECRET_RESOURCE_GROUP }}
+      SECRET_PROJECT: ${{ vars.SECRET_PROJECT }}
+      SECRET_FOLDER: ${{ vars.SECRET_FOLDER }}
+      SECRET_NAME: ${{ vars.SECRET_NAME }}
+    steps:
+      - name: Check out the pull request head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install agent dependencies
+        run: pip install -q anthropic requests pytest
+
+      - name: Install the Okta Privileged Access client (sft)
+        run: |
+          set -euo pipefail
+          curl -fsSL https://dist.scaleft.com/GPG-KEY-OktaPAM-2023 | gpg --dearmor | sudo tee /usr/share/keyrings/oktapam-2023-archive-keyring.gpg >/dev/null
+          echo "deb [signed-by=/usr/share/keyrings/oktapam-2023-archive-keyring.gpg] https://dist.scaleft.com/repos/deb noble okta" | sudo tee /etc/apt/sources.list.d/oktapam-stable.list >/dev/null
+          sudo apt-get -qq update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y scaleft-client-tools >/dev/null
+          echo "sft $(sft --version 2>&1 | head -1)"
+
+      - name: "Step 1: Prove identity with the GitHub OIDC token"
+        id: oidc
+        run: |
+          set -euo pipefail
+          OIDC_TOKEN=$(curl -sSfL -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${OPA_ADDR}" | jq -r '.value')
+          echo "::add-mask::$OIDC_TOKEN"
+          echo "OIDC_TOKEN=$OIDC_TOKEN" >> "$GITHUB_ENV"
+          # Claims are public facts about this run; print them, never the token.
+          PAYLOAD=$(echo "$OIDC_TOKEN" | cut -d. -f2 | tr '_-' '/+' | awk '{while(length($0)%4)$0=$0"=";print}' | base64 -d)
+          echo "$PAYLOAD" | jq '{iss, aud, sub, repository, event_name, workflow_ref, actor, run_id}'
+          echo "subject=$(echo "$PAYLOAD" | jq -r .sub)" >> "$GITHUB_OUTPUT"
+
+      - name: "Step 2: Exchange it for a short-lived Okta Privileged Access token"
+        id: opa
+        run: |
+          set -euo pipefail
+          OPA_TOKEN=$(sft wl authenticate --team "$SFT_TEAM" --connection "$OPA_WORKLOAD_CONNECTION" \
+            --jwt-env OIDC_TOKEN --role-hint "$OPA_WORKLOAD_ROLE" 2>&1 | tr -d '\r\n')
+          if [ -z "$OPA_TOKEN" ] || [[ "$OPA_TOKEN" == *error* ]]; then
+            echo "::error::OPA refused this workload: $OPA_TOKEN"; exit 1; fi
+          echo "::add-mask::$OPA_TOKEN"
+          echo "OPA_TOKEN=$OPA_TOKEN" >> "$GITHUB_ENV"
+          if [[ "$OPA_TOKEN" == *.*.* ]]; then
+            echo "$OPA_TOKEN" | cut -d. -f2 | tr '_-' '/+' | awk '{while(length($0)%4)$0=$0"=";print}' | base64 -d 2>/dev/null \
+              | jq '{sub, "connection": .["oktapa.cn"], "role": .["oktapa.rh"], "team": .["oktapa.tn"], "workload_claims": .["oktapa.wl"]}' || true
+          fi
+          echo "OPA issued a workload token for connection $OPA_WORKLOAD_CONNECTION, role $OPA_WORKLOAD_ROLE"
+
+      - name: "Step 3: Reveal the model credential from the OPA vault and run the review"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REVIEW_MODEL: ${{ vars.REVIEW_MODEL || 'claude-opus-5' }}
+        run: |
+          set -euo pipefail
+          echo "Visible to this workload:"; sft secrets list --team "$SFT_TEAM" 2>&1 | sed 's/^/  /' || true
+          KV=$(sft secrets reveal --team "$SFT_TEAM" --resource-group "$SECRET_RESOURCE_GROUP" \
+                --project "$SECRET_PROJECT" --path "$SECRET_FOLDER" --name "$SECRET_NAME" --output json)
+          ANTHROPIC_API_KEY=$(echo "$KV" | jq -r '.[] | select(.key_name=="api_key") | .secret_value')
+          echo "::add-mask::$ANTHROPIC_API_KEY"
+          test -n "$ANTHROPIC_API_KEY" || { echo "::error::secret reveal returned no api_key"; exit 1; }
+          echo "Revealed $SECRET_FOLDER/$SECRET_NAME (${#ANTHROPIC_API_KEY} chars) for this run only"
+          export ANTHROPIC_API_KEY
+          export IDENTITY_CHAIN=$(jq -nc --arg s "${{ steps.oidc.outputs.subject }}" --arg c "$OPA_WORKLOAD_CONNECTION" \
+                --arg r "$OPA_WORKLOAD_ROLE" --arg p "$SECRET_RESOURCE_GROUP/$SECRET_PROJECT/$SECRET_FOLDER/$SECRET_NAME" \
+                '{subject:$s, connection:$c, role:$r, secret_path:$p}')
+          python3 agent/review_agent.py
+
+      - name: Identity chain summary
+        if: always()
+        run: |
+          {
+            echo "### How this run authenticated"
+            echo
+            echo "| Hop | Identity | Issued by |"
+            echo "|---|---|---|"
+            echo "| 1 | \`${{ steps.oidc.outputs.subject }}\` | GitHub Actions OIDC |"
+            echo "| 2 | connection \`$OPA_WORKLOAD_CONNECTION\`, role \`$OPA_WORKLOAD_ROLE\` | Okta Privileged Access ($OPA_ADDR) |"
+            echo "| 3 | secret \`$SECRET_RESOURCE_GROUP/$SECRET_PROJECT/$SECRET_FOLDER/$SECRET_NAME\` | OPA vault, revealed for this run |"
+            echo
+            echo "No long-lived API key exists in this repository's secrets."
+          } >> "$GITHUB_STEP_SUMMARY"
