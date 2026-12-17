@@ -251,8 +251,9 @@ def post_review(ctx: dict, review: dict) -> dict:
         body += (
             "\n\n---\n"
             f"<sub>Reviewed by the TaskVantage autonomous agent (`{MODEL}`). "
-            f"Workload identity: `{IDENTITY.get('subject', '?')}` via Okta Privileged Access connection "
-            f"`{IDENTITY.get('connection', '?')}`, role `{IDENTITY.get('role', '?')}`; Bedrock credential revealed "
+            f"CI identity `{IDENTITY.get('subject', '?')}` (OPA connection `{IDENTITY.get('connection', '?')}`, role `{IDENTITY.get('role', '?')}`) "
+            f"bootstrapped Okta AI agent `{IDENTITY.get('agent_id', '?')}` (OPA connection `{IDENTITY.get('agent_connection', '?')}`, "
+            f"role `{IDENTITY.get('agent_role', '?')}`); Bedrock credential revealed "
             f"from OPA secret `{IDENTITY.get('secret_path', '?')}` (no static key in this repository).</sub>"
         )
     payload = {"commit_id": ctx["head_sha"], "event": review["event"], "body": body, "comments": comments}
