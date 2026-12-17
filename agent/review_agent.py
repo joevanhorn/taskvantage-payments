@@ -7,8 +7,9 @@ specific workload identity. The agent explores the repository with tools,
 decides on a verdict, and posts a review on the pull request.
 
 Environment:
-  AWS_BEARER_TOKEN_BEDROCK  Amazon Bedrock API key revealed from OPA by the workflow (never logged)
-  BEDROCK_REGION            region the model is called in (default us-east-1)
+  AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY  credential revealed from OPA by the workflow (never logged)
+  BEDROCK_ROLE_ARN / BEDROCK_EXTERNAL_ID      Bedrock-only role the agent assumes with that credential
+  BEDROCK_REGION                              region the model is called in (default us-east-1)
   GITHUB_TOKEN        the job token (pull-requests: write)
   GITHUB_REPOSITORY   owner/repo
   PR_NUMBER           pull request number
@@ -26,6 +27,7 @@ import sys
 from pathlib import Path
 
 import anthropic
+import boto3
 import requests
 
 REPO = os.environ["GITHUB_REPOSITORY"]
@@ -261,8 +263,20 @@ def main() -> int:
     ctx = pr_context()
     log(f"Reviewing {REPO}#{PR} '{ctx['title']}' ({len(ctx['files'])} files) with {MODEL}")
 
-    # The Bedrock API key (AWS_BEARER_TOKEN_BEDROCK) came from OPA via the workflow.
-    client = anthropic.AnthropicBedrockMantle(aws_region=BEDROCK_REGION)
+    # The AWS credential came from OPA via the workflow; it may only assume this one role.
+    role_arn = os.environ.get("BEDROCK_ROLE_ARN")
+    if role_arn:
+        sts = boto3.client("sts", region_name=BEDROCK_REGION)
+        creds = sts.assume_role(
+            RoleArn=role_arn, RoleSessionName=f"pr-review-agent-pr{PR}",
+            ExternalId=os.environ.get("BEDROCK_EXTERNAL_ID", "opa-pr-review-agent"), DurationSeconds=3600,
+        )["Credentials"]
+        log(f"Assumed {role_arn} for this run (session expires {creds['Expiration'].isoformat()})")
+        client = anthropic.AnthropicBedrockMantle(
+            aws_region=BEDROCK_REGION, aws_access_key=creds["AccessKeyId"],
+            aws_secret_key=creds["SecretAccessKey"], aws_session_token=creds["SessionToken"])
+    else:
+        client = anthropic.AnthropicBedrockMantle(aws_region=BEDROCK_REGION)
     messages = [{
         "role": "user",
         "content": (

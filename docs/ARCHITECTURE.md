@@ -27,7 +27,7 @@ Treat the review job as a **workload identity** in Okta Privileged Access (OPA).
   role** by claim conditions, and issues a short-lived OPA access token.
 * A **security policy** names the role as principal and grants exactly two privileges on
   one secret folder: list and reveal.
-* The agent's model credential, an Amazon Bedrock API key for a dedicated IAM user that may only invoke Anthropic models, sits in that folder as an OPA **secret**. The workflow
+* The agent's model credential, an AWS access key for a dedicated IAM user whose only permission is to assume a Bedrock-only role in the account where Claude runs, sits in that folder as an OPA **secret**. The workflow
   reveals it into the job's memory for this run, masks it, and hands it to the agent
   process. It is never stored in GitHub.
 * Every hop lands in the Okta System Log (`pam.auth_token.issue`, `pam.secret.reveal`)
@@ -64,7 +64,7 @@ safe to publish.
       pull request page                 |                                          |
                                         |  secret  AI-Agent-Secrets /               |
                                         |    code-review-agent / pr-review-agent /  |
-                                        |    bedrock-api-key  {api_key: ...}      |
+                                        |    bedrock-credential  {api_key: ...}      |
                                         +------------------------------------------+
                                                           |
                                                           v  (every hop)
@@ -85,7 +85,7 @@ safe to publish.
 | Object | Name | What it decides |
 |---|---|---|
 | Resource group / project / folder | `AI-Agent-Secrets` / `code-review-agent` / `pr-review-agent` | Where agent secrets live. One folder per agent keeps the policy blast radius to that agent. |
-| Secret | `bedrock-api-key` (keys `api_key`, `provider`, `region`, `model`, `aws_account`) | The model credential: an Amazon Bedrock API key for a dedicated IAM user that may only invoke Anthropic models. Minted by the setup workflow with a 90-day expiry; rotation is a re-run. Plain-text secret (GA Sept 2026), so the runner needs no client-side decryption. |
+| Secret | `bedrock-credential` (keys `api_key`, `provider`, `region`, `model`, `aws_account`) | The model credential: an AWS access key for a dedicated IAM user whose only permission is to assume a Bedrock-only role in the account where Claude runs. Minted by the setup workflow with a 90-day expiry; rotation is a re-run. Plain-text secret (GA Sept 2026), so the runner needs no client-side decryption. |
 | Workload connection | `github-actions-pr-review` (type JWT, TTL 900 s) | Which external identity provider to trust and the floor every token must meet: GitHub's JWKS, `repository_owner`, `repository`. |
 | Workload role | `pr-review-agent` | Which jobs become this principal: the connection above plus `event_name == pull_request` and `workflow_ref` starting with this workflow's path. A `workflow_dispatch` run of another workflow in the same repository does not match. |
 | Security policy | `PR-Review-Agent-Secrets` | Role as principal, one `secret_based_resource` rule on the folder, privileges `list` and `secret_reveal` only. No create, update or delete. No MFA or access-request step, since a headless workload cannot answer one. |
@@ -104,7 +104,7 @@ existing OPA service-user secrets. The script is idempotent and reuses objects b
    sends the JWT to OPA. OPA fetches GitHub's JWKS, verifies the signature, checks the
    connection conditions, checks the role requirements, and returns a 15-minute OPA token.
    The Okta System Log records `pam.auth_token.issue` with the workload as actor.
-4. `sft secrets reveal` on `AI-Agent-Secrets/code-review-agent/pr-review-agent/bedrock-api-key`.
+4. `sft secrets reveal` on `AI-Agent-Secrets/code-review-agent/pr-review-agent/bedrock-credential`.
    The policy engine confirms the role has `secret_reveal` on that folder and returns the
    value. The System Log records `pam.secret.reveal`.
 5. The workflow masks the value, exports it to the agent process only, and runs the agent.
