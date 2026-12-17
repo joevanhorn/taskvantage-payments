@@ -7,7 +7,8 @@ specific workload identity. The agent explores the repository with tools,
 decides on a verdict, and posts a review on the pull request.
 
 Environment:
-  ANTHROPIC_API_KEY   revealed from OPA by the workflow (never logged)
+  AWS_BEARER_TOKEN_BEDROCK  Amazon Bedrock API key revealed from OPA by the workflow (never logged)
+  BEDROCK_REGION            region the model is called in (default us-east-1)
   GITHUB_TOKEN        the job token (pull-requests: write)
   GITHUB_REPOSITORY   owner/repo
   PR_NUMBER           pull request number
@@ -29,7 +30,8 @@ import requests
 
 REPO = os.environ["GITHUB_REPOSITORY"]
 PR = int(os.environ["PR_NUMBER"])
-MODEL = os.environ.get("REVIEW_MODEL", "claude-opus-5")
+MODEL = os.environ.get("REVIEW_MODEL", "anthropic.claude-sonnet-5")
+BEDROCK_REGION = os.environ.get("BEDROCK_REGION", "us-east-1")
 GH = "https://api.github.com"
 GH_HEADERS = {
     "Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
@@ -248,7 +250,7 @@ def post_review(ctx: dict, review: dict) -> dict:
             "\n\n---\n"
             f"<sub>Reviewed by the TaskVantage autonomous agent (`{MODEL}`). "
             f"Workload identity: `{IDENTITY.get('subject', '?')}` via Okta Privileged Access connection "
-            f"`{IDENTITY.get('connection', '?')}`, role `{IDENTITY.get('role', '?')}`; model credential revealed "
+            f"`{IDENTITY.get('connection', '?')}`, role `{IDENTITY.get('role', '?')}`; Bedrock credential revealed "
             f"from OPA secret `{IDENTITY.get('secret_path', '?')}` (no static key in this repository).</sub>"
         )
     payload = {"commit_id": ctx["head_sha"], "event": review["event"], "body": body, "comments": comments}
@@ -259,7 +261,8 @@ def main() -> int:
     ctx = pr_context()
     log(f"Reviewing {REPO}#{PR} '{ctx['title']}' ({len(ctx['files'])} files) with {MODEL}")
 
-    client = anthropic.Anthropic()  # ANTHROPIC_API_KEY came from OPA via the workflow
+    # The Bedrock API key (AWS_BEARER_TOKEN_BEDROCK) came from OPA via the workflow.
+    client = anthropic.AnthropicBedrockMantle(aws_region=BEDROCK_REGION)
     messages = [{
         "role": "user",
         "content": (

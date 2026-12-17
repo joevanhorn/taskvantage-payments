@@ -17,7 +17,7 @@ pull request opened
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design, the OPA objects involved
-and why this beats a `ANTHROPIC_API_KEY` repository secret.
+and why this beats a `AWS_BEARER_TOKEN_BEDROCK` repository secret.
 
 ## Repository layout
 
@@ -37,7 +37,7 @@ and why this beats a `ANTHROPIC_API_KEY` repository secret.
 | `SFT_TEAM` | `ofcto-workforce-prod` |
 | `OPA_WORKLOAD_CONNECTION` | `github-actions-pr-review` |
 | `OPA_WORKLOAD_ROLE` | `pr-review-agent` |
-| `SECRET_RESOURCE_GROUP` / `SECRET_PROJECT` / `SECRET_FOLDER` / `SECRET_NAME` | `AI-Agent-Secrets` / `code-review-agent` / `pr-review-agent` / `anthropic-api-key` |
-| `REVIEW_MODEL` | `claude-opus-5` |
+| `SECRET_RESOURCE_GROUP` / `SECRET_PROJECT` / `SECRET_FOLDER` / `SECRET_NAME` | `AI-Agent-Secrets` / `code-review-agent` / `pr-review-agent` / `bedrock-api-key` |
+| `REVIEW_MODEL` / `BEDROCK_REGION` | `anthropic.claude-sonnet-5` / `us-east-1` |
 
-There is intentionally no `ANTHROPIC_API_KEY` secret in this repository.
+There is intentionally no `AWS_BEARER_TOKEN_BEDROCK` secret in this repository.
