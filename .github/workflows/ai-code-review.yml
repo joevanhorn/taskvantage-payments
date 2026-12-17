@@ -3,8 +3,8 @@ name: AI Code Review
 # An autonomous agent reviews every pull request. It holds no static API key:
 # the job proves who it is with GitHub's OIDC token, Okta Privileged Access
 # (OPA) verifies that identity against a workload connection and role, and
-# only then releases the model credential (an Amazon Bedrock API key) from
-# the OPA vault for this run.
+# only then releases the model credential from the OPA vault for this run:
+# an AWS key that can do exactly one thing, assume a Bedrock-only role.
 
 on:
   pull_request:
@@ -44,7 +44,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install agent dependencies
-        run: pip install -q "anthropic[bedrock]" requests pytest
+        run: pip install -q "anthropic[bedrock]" boto3 requests pytest
 
       - name: Install the Okta Privileged Access client (sft)
         run: |
@@ -94,12 +94,15 @@ jobs:
           echo "Visible to this workload:"; sft secrets list --team "$SFT_TEAM" 2>&1 | sed 's/^/  /' || true
           KV=$(sft secrets reveal --team "$SFT_TEAM" --resource-group "$SECRET_RESOURCE_GROUP" \
                 --project "$SECRET_PROJECT" --path "$SECRET_FOLDER" --name "$SECRET_NAME" --output json)
-          AWS_BEARER_TOKEN_BEDROCK=$(echo "$KV" | jq -r '.[] | select(.key_name=="api_key") | .secret_value')
-          echo "::add-mask::$AWS_BEARER_TOKEN_BEDROCK"
-          test -n "$AWS_BEARER_TOKEN_BEDROCK" || { echo "::error::secret reveal returned no api_key"; exit 1; }
-          echo "Revealed $SECRET_FOLDER/$SECRET_NAME (${#AWS_BEARER_TOKEN_BEDROCK} chars) for this run only"
-          echo "Non-secret fields: $(echo "$KV" | jq -c '[.[] | select(.key_name!="api_key") | {(.key_name): .secret_value}] | add')"
-          export AWS_BEARER_TOKEN_BEDROCK
+          field() { echo "$KV" | jq -r --arg k "$1" '.[] | select(.key_name==$k) | .secret_value'; }
+          AWS_ACCESS_KEY_ID=$(field aws_access_key_id); AWS_SECRET_ACCESS_KEY=$(field aws_secret_access_key)
+          echo "::add-mask::$AWS_ACCESS_KEY_ID"; echo "::add-mask::$AWS_SECRET_ACCESS_KEY"
+          test -n "$AWS_SECRET_ACCESS_KEY" || { echo "::error::secret reveal returned no credential"; exit 1; }
+          echo "Revealed $SECRET_FOLDER/$SECRET_NAME for this run only"
+          echo "Non-secret fields: $(echo "$KV" | jq -c '[.[] | select(.key_name|IN("aws_access_key_id","aws_secret_access_key","api_key")|not) | {(.key_name): .secret_value}] | add')"
+          export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+          export BEDROCK_ROLE_ARN=$(field role_arn) BEDROCK_EXTERNAL_ID=$(field external_id)
+          export BEDROCK_REGION=$(field region); export REVIEW_MODEL=$(field model)
           export IDENTITY_CHAIN=$(jq -nc --arg s "${{ steps.oidc.outputs.subject }}" --arg c "$OPA_WORKLOAD_CONNECTION" \
                 --arg r "$OPA_WORKLOAD_ROLE" --arg p "$SECRET_RESOURCE_GROUP/$SECRET_PROJECT/$SECRET_FOLDER/$SECRET_NAME" \
                 '{subject:$s, connection:$c, role:$r, secret_path:$p}')
