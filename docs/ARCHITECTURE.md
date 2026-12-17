@@ -27,9 +27,11 @@ Treat the review job as a **workload identity** in Okta Privileged Access (OPA).
   role** by claim conditions, and issues a short-lived OPA access token.
 * A **security policy** names the role as principal and grants exactly two privileges on
   one secret folder: list and reveal.
-* The agent's model credential, an AWS access key for a dedicated IAM user whose only permission is to assume a Bedrock-only role in the account where Claude runs, sits in that folder as an OPA **secret**. The workflow
-  reveals it into the job's memory for this run, masks it, and hands it to the agent
-  process. It is never stored in GitHub.
+* The agent's model credential sits in that folder as an OPA **secret**: an AWS access key whose
+  only permission is to assume a Bedrock-only role in the account where Claude runs. The workflow
+  reveals it into the job's memory for this run, masks it, and hands it to the agent process,
+  which assumes the role for one hour and calls Claude Sonnet 5 on Amazon Bedrock. It is never
+  stored in GitHub.
 * Every hop lands in the Okta System Log (`pam.auth_token.issue`, `pam.secret.reveal`)
   with the workload as actor.
 
@@ -85,7 +87,8 @@ safe to publish.
 | Object | Name | What it decides |
 |---|---|---|
 | Resource group / project / folder | `AI-Agent-Secrets` / `code-review-agent` / `pr-review-agent` | Where agent secrets live. One folder per agent keeps the policy blast radius to that agent. |
-| Secret | `bedrock-credential` (keys `api_key`, `provider`, `region`, `model`, `aws_account`) | The model credential: an AWS access key for a dedicated IAM user whose only permission is to assume a Bedrock-only role in the account where Claude runs. Minted by the setup workflow with a 90-day expiry; rotation is a re-run. Plain-text secret (GA Sept 2026), so the runner needs no client-side decryption. |
+| Secret | `bedrock-credential` (keys `aws_access_key_id`, `aws_secret_access_key`, `role_arn`, `external_id`, `region`, `model`, `aws_account`) | The model credential: an AWS access key for IAM user `opa-pr-review-agent` (account 026703081640, the only account whose SCP allows IAM users) whose single permission is `sts:AssumeRole` on `opa-pr-review-agent-bedrock` in 959737396568. That role may only invoke Anthropic models on Bedrock. Rotation is a new key pair plus a re-run of the setup workflow with `rotate_secret=true`. Plain-text secret (GA Sept 2026), so the runner needs no client-side decryption. |
+| Operator group and policy | `AI-Agent-Secret-Operators`, `AI-Agent-Secrets-Operators` | Secrets in OPA are governed by policy, not by admin role. The GitOps service user sits in this group, and the policy lets it list, create, update and delete secrets in the folder but never reveal them. Humans who need to rotate get added here. |
 | Workload connection | `github-actions-pr-review` (type JWT, TTL 900 s) | Which external identity provider to trust and the floor every token must meet: GitHub's JWKS, `repository_owner`, `repository`. |
 | Workload role | `pr-review-agent` | Which jobs become this principal: the connection above plus `event_name == pull_request` and `workflow_ref` starting with this workflow's path. A `workflow_dispatch` run of another workflow in the same repository does not match. |
 | Security policy | `PR-Review-Agent-Secrets` | Role as principal, one `secret_based_resource` rule on the folder, privileges `list` and `secret_reveal` only. No create, update or delete. No MFA or access-request step, since a headless workload cannot answer one. |
@@ -107,7 +110,10 @@ existing OPA service-user secrets. The script is idempotent and reuses objects b
 4. `sft secrets reveal` on `AI-Agent-Secrets/code-review-agent/pr-review-agent/bedrock-credential`.
    The policy engine confirms the role has `secret_reveal` on that folder and returns the
    value. The System Log records `pam.secret.reveal`.
-5. The workflow masks the value, exports it to the agent process only, and runs the agent.
+5. The workflow masks the credential, exports it to the agent process only, and runs the
+   reviewer. The reviewer is checked out from the **base branch** into `.reviewer/`, so a pull
+   request cannot edit the code that reviews it. The agent assumes `opa-pr-review-agent-bedrock`
+   (external ID, one-hour session) and calls Sonnet 5 on Bedrock over SigV4.
 6. The agent reads the diff, opens surrounding code, runs the tests, and calls
    `submit_review`. The workflow posts the review to the pull request with inline comments.
 7. The job ends. The OPA token expires on its own. Nothing persists on the runner.
@@ -124,6 +130,12 @@ existing OPA service-user secrets. The script is idempotent and reuses objects b
 | The agent's identity is implicit | The agent is a named principal in OPA with its own policy |
 
 ## 6. Trust boundaries and residual risk
+
+* **Why not a Bedrock API key.** Bedrock API keys are bound to IAM users. The org's service
+  control policy denies `iam:CreateUser` in every account that can run Anthropic models, and the
+  one account that allows users has Anthropic models blocked by AWS for new accounts. The
+  vaulted AWS key plus a Bedrock-only role is the closest equivalent and keeps model traffic in
+  the team's own AWS account.
 
 * **The runner sees the secret.** Anyone who can change the workflow on a branch that
   reaches `pull_request` can print it. Mitigations used here: the secret is masked, the

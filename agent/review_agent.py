@@ -40,7 +40,7 @@ GH_HEADERS = {
     "Accept": "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28",
 }
-ROOT = Path(os.environ.get("GITHUB_WORKSPACE", ".")).resolve()
+ROOT = Path(os.environ.get("GITHUB_WORKSPACE", ".")).resolve()  # the PR head; the reviewer itself runs from .reviewer/
 IDENTITY = json.loads(os.environ.get("IDENTITY_CHAIN", "{}"))
 MAX_TURNS = 24
 
@@ -105,14 +105,14 @@ def tool_list_files(directory: str = ".") -> str:
     p = _safe(directory)
     out = []
     for f in sorted(p.rglob("*")):
-        if f.is_file() and ".git" not in f.parts and "__pycache__" not in f.parts:
+        if f.is_file() and ".git" not in f.parts and "__pycache__" not in f.parts and ".reviewer" not in f.parts:
             out.append(str(f.relative_to(ROOT)))
     return "\n".join(out[:300])
 
 
 def tool_search(pattern: str, path: str = ".") -> str:
     res = subprocess.run(
-        ["grep", "-rn", "-I", "--exclude-dir=.git", "--exclude-dir=__pycache__", "-E", pattern, str(_safe(path))],
+        ["grep", "-rn", "-I", "--exclude-dir=.git", "--exclude-dir=__pycache__", "--exclude-dir=.reviewer", "-E", pattern, str(_safe(path))],
         capture_output=True, text=True, timeout=30,
     )
     txt = res.stdout.replace(str(ROOT) + "/", "")
@@ -133,8 +133,8 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
-                "start_line": {"type": "integer", "minimum": 1},
-                "end_line": {"type": "integer", "minimum": 1},
+                "start_line": {"type": "integer"},
+                "end_line": {"type": "integer"},
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -183,7 +183,7 @@ TOOLS = [
                         "type": "object",
                         "properties": {
                             "path": {"type": "string"},
-                            "line": {"type": "integer", "minimum": 1},
+                            "line": {"type": "integer"},
                             "body": {"type": "string"},
                         },
                         "required": ["path", "line", "body"],
