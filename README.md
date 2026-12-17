@@ -12,6 +12,7 @@ pull request opened
    -> sft wl authenticate: OPA validates the JWT against the workload connection,
       matches the workload role, issues a 15 minute OPA token
    -> sft secrets reveal: policy lets that role reveal one secret folder
+   -> agent assumes a Bedrock-only role with that credential and calls Claude Sonnet 5 on Bedrock
    -> agent reviews the diff with tools (read, search, run tests) and posts the review
    -> every hop is in the Okta System Log as pam.auth_token.issue / pam.secret.reveal
 ```
