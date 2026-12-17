@@ -133,8 +133,8 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
-                "start_line": {"type": "integer", "minimum": 1},
-                "end_line": {"type": "integer", "minimum": 1},
+                "start_line": {"type": "integer"},
+                "end_line": {"type": "integer"},
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -183,7 +183,7 @@ TOOLS = [
                         "type": "object",
                         "properties": {
                             "path": {"type": "string"},
-                            "line": {"type": "integer", "minimum": 1},
+                            "line": {"type": "integer"},
                             "body": {"type": "string"},
                         },
                         "required": ["path", "line", "body"],
