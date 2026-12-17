@@ -1,0 +1,157 @@
+# Autonomous PR review with Okta Privileged Access workload identity
+
+**Design and architecture note** for the TaskVantage Payments demo. Companion to the
+recorded walkthrough.
+
+## 1. The problem
+
+Autonomous agents in CI need credentials: a model API key, often a bot token for the
+system they act on. The default is a long-lived key pasted into repository secrets.
+That key is a standing privilege. Anyone who can edit the workflow, open a pull request
+from a branch with write access, or read the secrets store can use it, and nothing ties
+its use back to a particular job. Rotating it means touching every repository that holds
+a copy.
+
+The agent itself is also a new kind of actor. It reads code, runs tests and posts reviews
+without a human in the loop, so the question "who is this and why does it have this
+credential" has to be answerable from the audit trail, not from a wiki page.
+
+## 2. The approach
+
+Treat the review job as a **workload identity** in Okta Privileged Access (OPA).
+
+* The job proves who it is with the identity its platform already gives it: GitHub's
+  OIDC token, signed by GitHub, carrying claims such as `repository`, `event_name` and
+  `workflow_ref`.
+* OPA validates that token against a **workload connection**, maps it to a **workload
+  role** by claim conditions, and issues a short-lived OPA access token.
+* A **security policy** names the role as principal and grants exactly two privileges on
+  one secret folder: list and reveal.
+* The agent's model credential sits in that folder as an OPA **secret**. The workflow
+  reveals it into the job's memory for this run, masks it, and hands it to the agent
+  process. It is never stored in GitHub.
+* Every hop lands in the Okta System Log (`pam.auth_token.issue`, `pam.secret.reveal`)
+  with the workload as actor.
+
+The repository holds no secret of its own. Its Actions configuration contains only
+identifiers (tenant URL, team, connection and role names, secret path), all of which are
+safe to publish.
+
+## 3. Components
+
+```
++---------------------------+          +------------------------------------------+
+| GitHub                    |          | Okta Privileged Access (taskvantage team) |
+|                           |          |                                          |
+|  pull request ----------> |  (1)     |  workload connection                      |
+|  ai-code-review.yml       | -------> |    github-actions-pr-review   (JWT)       |
+|    permissions:           |  OIDC    |    jwks: token.actions.githubusercontent  |
+|      id-token: write      |  JWT     |    conditions:                            |
+|      pull-requests: write |          |      repository_owner == joevanhorn        |
+|                           |  (2)     |      repository == joevanhorn/            |
+|  sft wl authenticate ---> | <------- |                 taskvantage-payments       |
+|                           |  OPA     |                                          |
+|  sft secrets reveal ----> |  token   |  workload role  pr-review-agent           |
+|                           |  (3)     |    requires connection above AND          |
+|  agent/review_agent.py    | <------- |      event_name == pull_request            |
+|    reads diff, runs tests |  secret  |      workflow_ref startswith               |
+|    posts PR review        |  value   |        .../ai-code-review.yml@             |
+|                           |          |                                          |
++---------------------------+          |  security policy PR-Review-Agent-Secrets  |
+             |                          |    principals: [pr-review-agent]          |
+             | (4) review               |    rule: secret folder pr-review-agent    |
+             v                          |          privileges: list, reveal         |
+      pull request page                 |                                          |
+                                        |  secret  AI-Agent-Secrets /               |
+                                        |    code-review-agent / pr-review-agent /  |
+                                        |    anthropic-api-key  {api_key: ...}      |
+                                        +------------------------------------------+
+                                                          |
+                                                          v  (every hop)
+                                                  Okta System Log
+                                        pam.auth_token.issue, pam.secret.reveal
+```
+
+### GitHub side (`joevanhorn/taskvantage-payments`)
+
+| Piece | Role |
+|---|---|
+| `.github/workflows/ai-code-review.yml` | Triggered on `pull_request`. Requests the OIDC token with `audience=<OPA tenant>`, runs `sft wl authenticate`, runs `sft secrets reveal`, launches the agent. Masks every token and the secret value. Writes an identity-chain table to the job summary. |
+| `agent/review_agent.py` | The reviewer. Anthropic SDK with tool use (`read_file`, `list_files`, `search`, `run_tests`, `submit_review`). It explores the checked-out PR head, forms a verdict and posts a GitHub review with inline comments anchored to new-side diff lines. The footer states which workload identity and which OPA secret path were used. |
+| Repository **variables** | Tenant URL, team, connection, role, secret path, model. No secrets. |
+
+### Okta Privileged Access side (team `ofcto-workforce-prod`)
+
+| Object | Name | What it decides |
+|---|---|---|
+| Resource group / project / folder | `AI-Agent-Secrets` / `code-review-agent` / `pr-review-agent` | Where agent secrets live. One folder per agent keeps the policy blast radius to that agent. |
+| Secret | `anthropic-api-key` (key `api_key`) | The model credential. Plain-text secret (GA Sept 2026), so the runner needs no client-side decryption. |
+| Workload connection | `github-actions-pr-review` (type JWT, TTL 900 s) | Which external identity provider to trust and the floor every token must meet: GitHub's JWKS, `repository_owner`, `repository`. |
+| Workload role | `pr-review-agent` | Which jobs become this principal: the connection above plus `event_name == pull_request` and `workflow_ref` starting with this workflow's path. A `workflow_dispatch` run of another workflow in the same repository does not match. |
+| Security policy | `PR-Review-Agent-Secrets` | Role as principal, one `secret_based_resource` rule on the folder, privileges `list` and `secret_reveal` only. No create, update or delete. No MFA or access-request step, since a headless workload cannot answer one. |
+
+All five are created by `scripts/opa_workload_setup.py` in the GitOps repository
+(`ofcto-workforce-taskvantage`), run by the `opa-workload-setup.yml` workflow with the
+existing OPA service-user secrets. The script is idempotent and reuses objects by name.
+
+## 4. Runtime sequence
+
+1. A pull request is opened or updated. GitHub starts `ai-code-review.yml` with
+   `id-token: write`.
+2. The job asks GitHub for an OIDC token whose audience is the OPA tenant URL. The
+   token's `sub` is `repo:joevanhorn/taskvantage-payments:pull_request`.
+3. `sft wl authenticate --connection github-actions-pr-review --role-hint pr-review-agent`
+   sends the JWT to OPA. OPA fetches GitHub's JWKS, verifies the signature, checks the
+   connection conditions, checks the role requirements, and returns a 15-minute OPA token.
+   The Okta System Log records `pam.auth_token.issue` with the workload as actor.
+4. `sft secrets reveal` on `AI-Agent-Secrets/code-review-agent/pr-review-agent/anthropic-api-key`.
+   The policy engine confirms the role has `secret_reveal` on that folder and returns the
+   value. The System Log records `pam.secret.reveal`.
+5. The workflow masks the value, exports it to the agent process only, and runs the agent.
+6. The agent reads the diff, opens surrounding code, runs the tests, and calls
+   `submit_review`. The workflow posts the review to the pull request with inline comments.
+7. The job ends. The OPA token expires on its own. Nothing persists on the runner.
+
+## 5. What this buys you
+
+| Static key in repo secrets | OPA workload identity |
+|---|---|
+| Standing credential, valid 24x7 from anywhere | Credential released only to a job that can prove it is this repo's review workflow on a pull request |
+| Any workflow in the repo can read it | Only the workflow named in the role's `workflow_ref` condition matches |
+| No per-use audit beyond "a job ran" | `pam.auth_token.issue` and `pam.secret.reveal` per run, actor is the workload principal |
+| Rotation means editing N repositories | Rotate once in OPA; every consumer gets the new value on its next run |
+| Revocation means finding every copy | Deactivate the connection or role; the next run fails closed |
+| The agent's identity is implicit | The agent is a named principal in OPA with its own policy |
+
+## 6. Trust boundaries and residual risk
+
+* **The runner sees the secret.** Anyone who can change the workflow on a branch that
+  reaches `pull_request` can print it. Mitigations used here: the secret is masked, the
+  role matches only this workflow file, and PRs from forks do not get `id-token: write`
+  by default. For production, add branch protection and code-owner review on
+  `.github/workflows/`.
+* **The model provider sees the code.** Same as any hosted model; choose the data-handling
+  terms you need. Nothing about the identity design changes that.
+* **The review comment is advisory.** The agent uses the job's `GITHUB_TOKEN`, which has
+  `pull-requests: write` only. It cannot merge or push.
+* **OPA is now in the critical path of CI.** A tenant outage fails the review job closed.
+  That is the correct failure mode for a credential release, but plan for it.
+
+## 7. Extending the pattern
+
+* Vault a bot account's GitHub token next to the model key so the review posts as a
+  named bot identity rather than `github-actions[bot]`.
+* Give a second agent (for example a dependency-upgrade agent) its own folder, role and
+  policy. Nothing is shared between agents.
+* Replace GitHub Actions with GitLab CI, CircleCI, GCP or AWS IAM: only the workload
+  connection changes. The role, policy, secret and agent stay the same.
+* Use the same role to grant the agent principal SSH to a test host, or a database
+  password checkout, when a review needs to run integration tests against live services.
+
+## 8. References
+
+* Okta Privileged Access, Workloads: https://help.okta.com/oie/en-us/content/topics/privileged-access/pam-workloads.htm
+* Okta blog, workload identity for automation: https://www.okta.com/blog/product-innovation/opa-workload-identity-automation/
+* OPA API, workload connections and roles: https://developer.okta.com/docs/api/openapi/opa/opa/workload-connections
+* GitHub Actions OIDC reference: https://docs.github.com/en/actions/reference/security/oidc
+* Community lab this workflow borrows its `sft` steps from: https://github.com/fabiograsso/okta-lab-workloads
