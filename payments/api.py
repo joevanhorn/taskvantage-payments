@@ -28,12 +28,13 @@ def post_charge(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
 
 def post_refund(charge_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     try:
-        rf = _ledger.refund(charge_id, body["amount_cents"], body.get("reason", "requested_by_customer"))
+        rf = _ledger.refund(charge_id, body["amount_cents"], body.get("reason", "requested_by_customer"),
+                            waive_fee=bool(body.get("waive_fee", False)))
     except KeyError as e:
         return _err(f"missing field {e.args[0]}", 400)
     except LedgerError as e:
         return _err(str(e), 422)
-    return _ok({"id": rf.id, "charge_id": rf.charge_id, "amount_cents": rf.amount_cents}, 201)
+    return _ok({"id": rf.id, "charge_id": rf.charge_id, "amount_cents": rf.amount_cents, "fee_cents": rf.fee_cents}, 201)
 
 
 def get_balance(customer_id: str) -> tuple[int, dict[str, Any]]:

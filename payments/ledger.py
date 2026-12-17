@@ -46,8 +46,17 @@ class Refund:
     charge_id: str
     amount_cents: int
     reason: str
+    fee_cents: int = 0
     id: str = field(default_factory=lambda: f"re_{uuid4().hex[:12]}")
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+REFUND_FEE_RATE = 0.029  # 2.9% processing fee retained on refunds
+
+
+def refund_fee(amount_cents: int) -> int:
+    """Processing fee retained when a refund is issued."""
+    return int(round(amount_cents * REFUND_FEE_RATE, 0))
 
 
 class Ledger:
@@ -70,15 +79,18 @@ class Ledger:
             raise ChargeNotFound(charge_id) from None
 
     # --- refunds -----------------------------------------------------------
-    def refund(self, charge_id: str, amount_cents: int, reason: str = "requested_by_customer") -> Refund:
+    def refund(self, charge_id: str, amount_cents: int, reason: str = "requested_by_customer",
+               waive_fee: bool = False) -> Refund:
         ch = self.get_charge(charge_id)
         if not isinstance(amount_cents, int) or amount_cents <= 0:
             raise InvalidAmount("refund amount must be a positive integer number of cents")
-        if amount_cents > ch.refundable_cents:
+        fee = 0 if waive_fee else refund_fee(amount_cents)
+        net = amount_cents - fee
+        if net > ch.refundable_cents:
             raise RefundExceedsCharge(
-                f"refund of {amount_cents} exceeds refundable balance {ch.refundable_cents}"
+                f"refund of {net} exceeds refundable balance {ch.refundable_cents}"
             )
-        rf = Refund(charge_id=charge_id, amount_cents=amount_cents, reason=reason)
+        rf = Refund(charge_id=charge_id, amount_cents=net, reason=reason, fee_cents=fee)
         ch.refunded_cents += amount_cents
         self._refunds[rf.id] = rf
         return rf
