@@ -101,9 +101,11 @@ jobs:
           set -euo pipefail
           echo "Visible to the CI identity:"; sft secrets list --team "$SFT_TEAM" 2>&1 | sed 's/^/  /' || true
           KV=$(sft secrets reveal --team "$SFT_TEAM" --resource-group "$SECRET_RESOURCE_GROUP" \
-                --project "$SECRET_PROJECT" --path "$SECRET_FOLDER" --name "$AGENT_KEY_SECRET_NAME" --output json)
+                --project "$SECRET_PROJECT" --path "$SECRET_FOLDER" --name "$AGENT_KEY_SECRET_NAME" --output json 2>/dev/null)
           field() { echo "$KV" | jq -r --arg k "$1" '.[] | select(.key_name==$k) | .secret_value'; }
-          PEM=$(field private_key_pem); echo "::add-mask::$PEM"
+          PEM=$(field private_key_pem)
+          # ::add-mask:: takes ONE line; mask a multi-line value line by line or the rest prints in the log
+          while IFS= read -r line; do [ -n "$line" ] && echo "::add-mask::$line"; done <<< "$PEM"
           CLIENT_ID=$(field client_id); KID=$(field kid); TOKEN_URL=$(field token_url); SCOPE=$(field scope); AGENT_ID=$(field agent_id)
           test -n "$PEM" || { echo "::error::agent key reveal returned nothing"; exit 1; }
           echo "Revealed $SECRET_FOLDER/$AGENT_KEY_SECRET_NAME for Okta AI agent $AGENT_ID (client $CLIENT_ID)"
