@@ -100,15 +100,23 @@ jobs:
         run: |
           set -euo pipefail
           echo "Visible to the CI identity:"; sft secrets list --team "$SFT_TEAM" 2>&1 | sed 's/^/  /' || true
+          # Policy lets this identity see exactly one secret: the agent key. Discover it rather than hard-code the name,
+          # so a rotation (which creates okta-agent-key-<kid>) needs no workflow change.
+          KEY_NAME=$(sft secrets list --team "$SFT_TEAM" --resource-group "$SECRET_RESOURCE_GROUP" --project "$SECRET_PROJECT" \
+                       --path "$SECRET_FOLDER" --output json 2>/dev/null | jq -r --arg d "$AGENT_KEY_SECRET_NAME" \
+                       '[.[] | select(.type=="key_value_secret" and (.name|startswith($d)))] | sort_by(.name) | last | .name // $d' 2>/dev/null || echo "$AGENT_KEY_SECRET_NAME")
+          [ -n "$KEY_NAME" ] && [ "$KEY_NAME" != "null" ] || KEY_NAME="$AGENT_KEY_SECRET_NAME"
+          echo "Agent key secret: $KEY_NAME"
           KV=$(sft secrets reveal --team "$SFT_TEAM" --resource-group "$SECRET_RESOURCE_GROUP" \
-                --project "$SECRET_PROJECT" --path "$SECRET_FOLDER" --name "$AGENT_KEY_SECRET_NAME" --output json 2>/dev/null)
+                --project "$SECRET_PROJECT" --path "$SECRET_FOLDER" --name "$KEY_NAME" --output json 2>/dev/null)
           field() { echo "$KV" | jq -r --arg k "$1" '.[] | select(.key_name==$k) | .secret_value'; }
           PEM=$(field private_key_pem)
           # ::add-mask:: takes ONE line; mask a multi-line value line by line or the rest prints in the log
           while IFS= read -r line; do [ -n "$line" ] && echo "::add-mask::$line"; done <<< "$PEM"
           CLIENT_ID=$(field client_id); KID=$(field kid); TOKEN_URL=$(field token_url); SCOPE=$(field scope); AGENT_ID=$(field agent_id)
           test -n "$PEM" || { echo "::error::agent key reveal returned nothing"; exit 1; }
-          echo "Revealed $SECRET_FOLDER/$AGENT_KEY_SECRET_NAME for Okta AI agent $AGENT_ID (client $CLIENT_ID)"
+          echo "Revealed $SECRET_FOLDER/$KEY_NAME for Okta AI agent $AGENT_ID (client $CLIENT_ID)"
+          echo "key_name=$KEY_NAME" >> "$GITHUB_OUTPUT"
           # private_key_jwt client assertion -> client_credentials at the custom authorization server
           OKTA_AGENT_TOKEN=$(PEM="$PEM" python3 - "$CLIENT_ID" "$KID" "$TOKEN_URL" "$SCOPE" <<'PY'
           import json, os, sys, time, uuid, urllib.parse, urllib.request, jwt
@@ -176,7 +184,7 @@ jobs:
             echo "|---|---|---|"
             echo "| 1 | \`${{ steps.oidc.outputs.subject }}\` | GitHub Actions OIDC |"
             echo "| 2 | connection \`$OPA_WORKLOAD_CONNECTION\`, role \`$OPA_WORKLOAD_ROLE\` | Okta Privileged Access ($OPA_ADDR) |"
-            echo "| 3 | secret \`$SECRET_FOLDER/$AGENT_KEY_SECRET_NAME\` revealed; signed in to Okta as AI agent \`${{ steps.okta.outputs.agent_id }}\` | OPA vault, then Okta custom authorization server |"
+            echo "| 3 | secret \`$SECRET_FOLDER/${{ steps.okta.outputs.key_name }}\` revealed; signed in to Okta as AI agent \`${{ steps.okta.outputs.agent_id }}\` | OPA vault, then Okta custom authorization server |"
             echo "| 4 | connection \`$OPA_WORKLOAD_CONNECTION_OKTA\`, role \`$OPA_WORKLOAD_ROLE_OKTA\` | Okta Privileged Access |"
             echo "| 5 | secret \`$SECRET_FOLDER/$SECRET_NAME\` | OPA vault, revealed for this run |"
             echo
