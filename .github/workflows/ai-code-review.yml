@@ -102,10 +102,8 @@ jobs:
           echo "Visible to the CI identity:"; sft secrets list --team "$SFT_TEAM" 2>&1 | sed 's/^/  /' || true
           # Policy lets this identity see exactly one secret: the agent key. Discover it rather than hard-code the name,
           # so a rotation (which creates okta-agent-key-<kid>) needs no workflow change.
-          KEY_NAME=$(sft secrets list --team "$SFT_TEAM" --resource-group "$SECRET_RESOURCE_GROUP" --project "$SECRET_PROJECT" \
-                       --path "$SECRET_FOLDER" --output json 2>/dev/null | jq -r --arg d "$AGENT_KEY_SECRET_NAME" \
-                       '[.[] | select(.type=="key_value_secret" and (.name|startswith($d)))] | sort_by(.name) | last | .name // $d' 2>/dev/null || echo "$AGENT_KEY_SECRET_NAME")
-          [ -n "$KEY_NAME" ] && [ "$KEY_NAME" != "null" ] || KEY_NAME="$AGENT_KEY_SECRET_NAME"
+          KEY_NAME=$(sft secrets list --team "$SFT_TEAM" 2>/dev/null | awk -v d="$AGENT_KEY_SECRET_NAME" 'NR>1 && index($1,d)==1 {print $1}' | sort | tail -1)
+          [ -n "$KEY_NAME" ] || KEY_NAME="$AGENT_KEY_SECRET_NAME"
           echo "Agent key secret: $KEY_NAME"
           KV=$(sft secrets reveal --team "$SFT_TEAM" --resource-group "$SECRET_RESOURCE_GROUP" \
                 --project "$SECRET_PROJECT" --path "$SECRET_FOLDER" --name "$KEY_NAME" --output json 2>/dev/null)
