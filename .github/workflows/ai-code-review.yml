@@ -3,7 +3,8 @@ name: AI Code Review
 # An autonomous agent reviews every pull request. It holds no static API key:
 # the job proves who it is with GitHub's OIDC token, Okta Privileged Access
 # (OPA) verifies that identity against a workload connection and role, and
-# only then releases the model credential from the OPA vault for this run.
+# only then releases the model credential (an Amazon Bedrock API key) from
+# the OPA vault for this run.
 
 on:
   pull_request:
@@ -31,6 +32,7 @@ jobs:
       SECRET_PROJECT: ${{ vars.SECRET_PROJECT }}
       SECRET_FOLDER: ${{ vars.SECRET_FOLDER }}
       SECRET_NAME: ${{ vars.SECRET_NAME }}
+      BEDROCK_REGION: ${{ vars.BEDROCK_REGION || 'us-east-1' }}
     steps:
       - name: Check out the pull request head
         uses: actions/checkout@v4
@@ -42,7 +44,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install agent dependencies
-        run: pip install -q anthropic requests pytest
+        run: pip install -q "anthropic[bedrock]" requests pytest
 
       - name: Install the Okta Privileged Access client (sft)
         run: |
@@ -86,17 +88,18 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          REVIEW_MODEL: ${{ vars.REVIEW_MODEL || 'claude-opus-5' }}
+          REVIEW_MODEL: ${{ vars.REVIEW_MODEL || 'anthropic.claude-sonnet-5' }}
         run: |
           set -euo pipefail
           echo "Visible to this workload:"; sft secrets list --team "$SFT_TEAM" 2>&1 | sed 's/^/  /' || true
           KV=$(sft secrets reveal --team "$SFT_TEAM" --resource-group "$SECRET_RESOURCE_GROUP" \
                 --project "$SECRET_PROJECT" --path "$SECRET_FOLDER" --name "$SECRET_NAME" --output json)
-          ANTHROPIC_API_KEY=$(echo "$KV" | jq -r '.[] | select(.key_name=="api_key") | .secret_value')
-          echo "::add-mask::$ANTHROPIC_API_KEY"
-          test -n "$ANTHROPIC_API_KEY" || { echo "::error::secret reveal returned no api_key"; exit 1; }
-          echo "Revealed $SECRET_FOLDER/$SECRET_NAME (${#ANTHROPIC_API_KEY} chars) for this run only"
-          export ANTHROPIC_API_KEY
+          AWS_BEARER_TOKEN_BEDROCK=$(echo "$KV" | jq -r '.[] | select(.key_name=="api_key") | .secret_value')
+          echo "::add-mask::$AWS_BEARER_TOKEN_BEDROCK"
+          test -n "$AWS_BEARER_TOKEN_BEDROCK" || { echo "::error::secret reveal returned no api_key"; exit 1; }
+          echo "Revealed $SECRET_FOLDER/$SECRET_NAME (${#AWS_BEARER_TOKEN_BEDROCK} chars) for this run only"
+          echo "Non-secret fields: $(echo "$KV" | jq -c '[.[] | select(.key_name!="api_key") | {(.key_name): .secret_value}] | add')"
+          export AWS_BEARER_TOKEN_BEDROCK
           export IDENTITY_CHAIN=$(jq -nc --arg s "${{ steps.oidc.outputs.subject }}" --arg c "$OPA_WORKLOAD_CONNECTION" \
                 --arg r "$OPA_WORKLOAD_ROLE" --arg p "$SECRET_RESOURCE_GROUP/$SECRET_PROJECT/$SECRET_FOLDER/$SECRET_NAME" \
                 '{subject:$s, connection:$c, role:$r, secret_path:$p}')
