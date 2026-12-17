@@ -18,7 +18,16 @@ credential" has to be answerable from the audit trail, not from a wiki page.
 
 ## 2. The approach
 
-Treat the review job as a **workload identity** in Okta Privileged Access (OPA).
+Treat the review job as **two chained workload identities** in Okta Privileged Access (OPA).
+The first is the platform's own: GitHub's OIDC token for this run. OPA accepts it and lets it
+reveal exactly one secret, the private key of an **Okta AI agent** registered for this reviewer
+(`TaskVantage PR Review Agent`, Directory > AI Agents). The second identity is that agent: with
+the key the job performs `client_credentials` (`private_key_jwt`) at a custom authorization server,
+`opa-workloads`, whose audience is the OPA tenant and whose tokens carry `agent_id`, `agent_name`
+and `agent_external_id`. OPA trusts that authorization server as a second workload connection.
+Only the agent identity may reveal the model credential.
+
+The mechanics of each hop are the same:
 
 * The job proves who it is with the identity its platform already gives it: GitHub's
   OIDC token, signed by GitHub, carrying claims such as `repository`, `event_name` and
@@ -89,9 +98,13 @@ safe to publish.
 | Resource group / project / folder | `AI-Agent-Secrets` / `code-review-agent` / `pr-review-agent` | Where agent secrets live. One folder per agent keeps the policy blast radius to that agent. |
 | Secret | `bedrock-credential` (keys `aws_access_key_id`, `aws_secret_access_key`, `role_arn`, `external_id`, `region`, `model`, `aws_account`) | The model credential: an AWS access key for IAM user `opa-pr-review-agent` (account 026703081640, the only account whose SCP allows IAM users) whose single permission is `sts:AssumeRole` on `opa-pr-review-agent-bedrock` in 959737396568. That role may only invoke Anthropic models on Bedrock. Rotation is a new key pair plus a re-run of the setup workflow with `rotate_secret=true`. Plain-text secret (GA Sept 2026), so the runner needs no client-side decryption. |
 | Operator group and policy | `AI-Agent-Secret-Operators`, `AI-Agent-Secrets-Operators` | Secrets in OPA are governed by policy, not by admin role. The GitOps service user sits in this group, and the policy lets it list, create, update and delete secrets in the folder but never reveal them. Humans who need to rotate get added here. |
-| Workload connection | `github-actions-pr-review` (type JWT, TTL 900 s) | Which external identity provider to trust and the floor every token must meet: GitHub's JWKS, `repository_owner`, `repository`. |
-| Workload role | `pr-review-agent` | Which jobs become this principal: the connection above plus `event_name == pull_request` and `workflow_ref` starting with this workflow's path. A `workflow_dispatch` run of another workflow in the same repository does not match. |
-| Security policy | `PR-Review-Agent-Secrets` | Role as principal, one `secret_based_resource` rule on the folder, privileges `list` and `secret_reveal` only. No create, update or delete. No MFA or access-request step, since a headless workload cannot answer one. |
+| Workload connection (hop 1) | `github-actions-pr-review` (type JWT, TTL 900 s) | Trusts GitHub's JWKS with `repository_owner` and `repository` pinned. |
+| Workload role (hop 1) | `pr-review-agent` | The connection above plus `event_name == pull_request` and `workflow_ref` starting with this workflow's path. |
+| Secret (hop 1 target) | `okta-agent-key` | The AI agent's `private_key_jwt` credential, client id, token URL and scope. Policy `PR-Review-Agent-Secrets` lets the hop-1 role list and reveal this one secret. |
+| Okta AI agent | `TaskVantage PR Review Agent` (`wlp29sw24l0QPbjNX1d8`) | The governed identity in Directory > AI Agents. Its service client `0oa29svafsfXwhdog1d8` (API services, `client_credentials`, `private_key_jwt`) carries the agent id, name and external id in its profile; Okta does not allow `client_credentials` on the agent's own workload client. |
+| Custom authorization server | `opa-workloads` (`aus29svihmxpIRHik1d8`) | Audience is the OPA tenant URL; scope `opa.workload`; claims `agent_id`, `agent_name`, `agent_external_id`; one access policy scoped to the service client; `client_credentials` rule with 10-minute tokens. |
+| Workload connection (hop 2) | `okta-ai-agent-pr-review` (type JWT) | Trusts the custom authorization server's JWKS with `cid` equal to the service client. |
+| Workload role (hop 2) | `pr-review-okta-agent` | The connection above plus `cid` and `agent_id` equal to the registered agent. Policy `PR-Review-Okta-Agent-Secrets` lets it list and reveal only `bedrock-credential`. |
 
 All five are created by `scripts/opa_workload_setup.py` in the GitOps repository
 (`ofcto-workforce-taskvantage`), run by the `opa-workload-setup.yml` workflow with the
@@ -104,12 +117,18 @@ existing OPA service-user secrets. The script is idempotent and reuses objects b
 2. The job asks GitHub for an OIDC token whose audience is the OPA tenant URL. The
    token's `sub` is `repo:joevanhorn/taskvantage-payments:pull_request`.
 3. `sft wl authenticate --connection github-actions-pr-review --role-hint pr-review-agent`
-   sends the JWT to OPA. OPA fetches GitHub's JWKS, verifies the signature, checks the
-   connection conditions, checks the role requirements, and returns a 15-minute OPA token.
-   The Okta System Log records `pam.auth_token.issue` with the workload as actor.
-4. `sft secrets reveal` on `AI-Agent-Secrets/code-review-agent/pr-review-agent/bedrock-credential`.
-   The policy engine confirms the role has `secret_reveal` on that folder and returns the
-   value. The System Log records `pam.secret.reveal`.
+   sends the JWT to OPA, which verifies it against GitHub's JWKS, checks the connection
+   conditions and role requirements, and returns a 15-minute OPA token.
+4. `sft secrets reveal` on `okta-agent-key`. The CI role may reveal this one secret. The System
+   Log records `pam.secret.reveal` with the CI workload as actor.
+5. The job builds a `private_key_jwt` assertion with that key and performs `client_credentials`
+   at `opa-workloads`. Okta returns a 10-minute token whose `aud` is the OPA tenant and whose
+   claims name the AI agent.
+6. `sft wl authenticate --connection okta-ai-agent-pr-review --role-hint pr-review-okta-agent`
+   presents that token. OPA verifies it against the authorization server's JWKS, matches `cid`
+   and `agent_id`, and issues a second OPA token. The job now acts as the Okta AI agent.
+7. `sft secrets reveal` on `bedrock-credential` succeeds for the agent role only. The System Log
+   records a second `pam.secret.reveal`, with the agent as actor.
 5. The workflow masks the credential, exports it to the agent process only, and runs the
    reviewer. The reviewer is checked out from the **base branch** into `.reviewer/`, so a pull
    request cannot edit the code that reviews it. The agent assumes `opa-pr-review-agent-bedrock`
@@ -137,10 +156,15 @@ existing OPA service-user secrets. The script is idempotent and reuses objects b
   vaulted AWS key plus a Bedrock-only role is the closest equivalent and keeps model traffic in
   the team's own AWS account.
 
-* **The runner sees the secret.** Anyone who can change the workflow on a branch that
-  reaches `pull_request` can print it. Mitigations used here: the secret is masked, the
-  role matches only this workflow file, and PRs from forks do not get `id-token: write`
-  by default. For production, add branch protection and code-owner review on
+* **The runner sees both secrets.** Anyone who can change the workflow on a branch that
+  reaches `pull_request` can print them. Mitigations used here: values are masked line by
+  line (GitHub's `::add-mask::` masks a single line; a multi-line PEM pushed through it once
+  during this build, after which the agent key was rotated), the role matches only this
+  workflow file, the reviewer runs from the base branch, and PRs from forks do not get
+  `id-token: write` by default.
+* **The agent key is a long-lived credential.** It is vaulted, revealed only to this workflow
+  on pull requests, and rotation is a new key pair, a JWKS update on the service client, and a
+  re-run of the setup workflow. For production, add branch protection and code-owner review on
   `.github/workflows/`.
 * **The model provider sees the code.** Same as any hosted model; choose the data-handling
   terms you need. Nothing about the identity design changes that.
