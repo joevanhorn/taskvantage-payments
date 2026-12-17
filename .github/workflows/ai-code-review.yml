@@ -34,10 +34,17 @@ jobs:
       SECRET_NAME: ${{ vars.SECRET_NAME }}
       BEDROCK_REGION: ${{ vars.BEDROCK_REGION || 'us-east-1' }}
     steps:
-      - name: Check out the pull request head
+      - name: Check out the pull request head (the code under review)
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Check out the reviewer from the base branch (a PR cannot edit its own reviewer)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          path: .reviewer
+          sparse-checkout: agent
 
       - uses: actions/setup-python@v5
         with:
@@ -106,7 +113,7 @@ jobs:
           export IDENTITY_CHAIN=$(jq -nc --arg s "${{ steps.oidc.outputs.subject }}" --arg c "$OPA_WORKLOAD_CONNECTION" \
                 --arg r "$OPA_WORKLOAD_ROLE" --arg p "$SECRET_RESOURCE_GROUP/$SECRET_PROJECT/$SECRET_FOLDER/$SECRET_NAME" \
                 '{subject:$s, connection:$c, role:$r, secret_path:$p}')
-          python3 agent/review_agent.py
+          python3 .reviewer/agent/review_agent.py
 
       - name: Identity chain summary
         if: always()
